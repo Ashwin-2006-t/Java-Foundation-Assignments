@@ -1,7 +1,5 @@
 -- ============================================================
 -- PROJECT: FinOps Cloud Cost Optimization Model
--- FILE: FinOps_Sample_Data_Inserts.sql
--- USERS: Ashwin T, Murildharan, Ajith, Aryasudhan
 -- ============================================================
 
 USE FinOps_Cloud_Cost_Optimization_Model;
