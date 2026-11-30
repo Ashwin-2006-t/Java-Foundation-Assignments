@@ -1965,3 +1965,275 @@ Procedure is usually created for insert/update/delete ops
 View cannnot take any i/p from end user
 Procedure can take i/p via IN parameter / INOUT parameter 
 */
+
+use lms_db_2026;
+
+-- Trigger (happens without manual calling)
+-- insert , delete, update 
+-- create a trigger and connect it to 
+-- 1. insert (before or after) 
+-- 2. delete (before or after)
+-- 3. update (before or after)
+
+CREATE TABLE IF NOT EXISTS `lms_db_2026`.`enrollment_audit_log` (
+  `id` INT NOT NULL AUTO_INCREMENT,
+  `action` VARCHAR(45) NULL,
+  `performed_by` VARCHAR(45) NULL,
+  `performed_at` DATE NULL,
+  `learner_id` INT NULL,
+  `course_id` INT NULL,
+  PRIMARY KEY (`id`))
+ENGINE = InnoDB;
+
+-- write a trigger that gets executed AFTER the INSERT on learner_course table happens. save the record of the operation in 
+-- enrollment_audit_log table
+
+DROP TRIGGER IF EXISTS trg_enroll_audit_logs;
+
+DELIMITER $$
+create trigger trg_enroll_audit_logs
+AFTER INSERT ON learner_course
+FOR EACH ROW 
+BEGIN
+	INSERT into enrollment_audit_log(action, performed_by, performed_at, learner_id, course_id) 
+    values ('ENROLL', user(), current_date() , NEW.learner_id , NEW.course_id);
+END;
+$$
+
+SHOW TRIGGERS;
+
+-- this trigger will fire on this query
+/*
+insert into learner_course(learner_id, course_id, date_of_enroll, amount_paid, coupon, discount)
+values 
+(p_learner_id, p_course_id, current_date(), p_amount_paid, p_coupon, v_discount); 
+*/
+
+CALL enroll_course(11, 2, 6000, 'OFF500'); -- works
+
+DELIMITER $$
+create trigger trg_unenroll_audit_logs
+AFTER DELETE ON learner_course
+FOR EACH ROW 
+BEGIN
+	INSERT into enrollment_audit_log(action, performed_by, performed_at, learner_id, course_id) 
+    values ('UN_ENROLL', user(), current_date() , OLD.learner_id , OLD.course_id);
+END;
+$$
+
+delete from learner_course where id=10;
+
+
+-- Create the instructor update trigger (when we update the instructor in course, creating the trigger )
+
+-- createing table for audit
+CREATE TABLE course_instructor_audit (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    course_id INT NOT NULL,
+    old_instructor_id INT NOT NULL,
+    new_instructor_id INT NOT NULL,
+    performed_by VARCHAR(100),
+    performed_at DATETIME
+) ENGINE = InnoDB;
+
+
+DELIMITER $$
+CREATE TRIGGER trg_course_instructor_update
+AFTER UPDATE ON course
+FOR EACH ROW
+BEGIN
+    IF OLD.instructor_id <> NEW.instructor_id THEN
+        INSERT INTO course_instructor_audit
+        (course_id, , new_instructor_id,
+         performed_by, performed_at)
+        VALUES
+        (OLD.id, OLD.instructor_id, NEW.instructor_id,
+         USER(), NOW());
+    END IF;
+END $$
+DELIMITER ;
+
+-- sample update
+UPDATE course
+SET instructor_id = 5
+WHERE id = 1;
+
+
+-- create a trigger to ensure that only enrolled learners can give a review about a course. 
+-- if the learner giving the review is not enrolled in that course then stop the operation altogather. 
+
+CREATE TABLE IF NOT EXISTS `lms_db_2026`.`review` (
+  `id` INT NOT NULL AUTO_INCREMENT,
+  `rating` DOUBLE NULL,
+  `review_text` VARCHAR(255) NULL,
+  `learner_id` INT NOT NULL,
+  `course_id` INT NOT NULL,
+  PRIMARY KEY (`id`));
+
+DELIMITER $$
+create trigger trg_review_check
+BEFORE INSERT on review
+FOR EACH ROW
+BEGIN
+	IF NOT EXISTS 
+		(select 1 
+        from learner_course lc 
+        where lc.learner_id = NEW.learner_id AND lc.course_id = NEW.course_id) THEN
+        
+        SIGNAL SQLSTATE '45000' SET message_text ='Learner has not enrolled in this course so not allowed to review it'; 
+	 
+	END IF; 
+END;
+$$
+
+insert into review(rating, review_text, learner_id, course_id) 
+values ('5.0', 'Good practical course', 7,2); 
+
+insert into review(rating, review_text, learner_id, course_id) 
+values ('1.0', 'garbage course', 11,1); 
+-- Error Code: 1644. Learner has not enrolled in this course so not allowed to review it
+
+
+
+
+-- ----------------------------------------------------Transaction ------------------------------------
+
+select @@autocommit; 
+
+-- @@autocommit tells us whether MySQL automatically commits individual transactions.
+-- Value	Meaning
+-- 1	Autocommit enabled
+-- 0	Autocommit disabled
+
+-- the default of @@autocommit is 1 which means that all our queries for insert, update and delete are already commited 
+-- so we never have to write COMMIT as such 
+
+-- As Devs, u do have an option to ROLLBACK the operations if you want to if it violates your criteria 
+
+/*
+ex. lets say we have 2 operations connected togather. 
+
+START Transaction 
+	insert op   --
+    update        |   Either both or nothing : Atomicity 
+			    --
+END 
+
+a review is inserted in review table and at the same time the review_count column/attribute in course table must be incremented to 1. 
+
+*/
+
+
+drop procedure post_review;
+
+DELIMITER //
+create procedure post_review( IN p_rating double, IN p_review_text varchar(255),IN p_learner_id INT, IN p_course_id INT)
+BEGIN
+	start transaction;
+    
+    savepoint review_add;
+    insert into review(rating, review_text, learner_id, course_id) 
+	values (p_rating, p_review_text, p_learner_id, p_course_id);
+    
+    savepoint review_update; 
+    update course SET review_count = (review_count+1) where id = p_course_id; 
+    
+    if (p_rating > 5 OR p_rating < 1) THEN
+    ROLLBACK to review_update;
+        signal sqlstate '45000' set message_text = 'Invalid rating given, update of review rolled back.';
+    END IF; 
+    
+    if row_count() = 1 THEN
+		COMMIT;
+	ELSE
+		ROLLBACK to review_add;
+        signal sqlstate '45000' set message_text = 'course count update failed, insert of review rolled back.';
+    END IF; 
+END;
+
+ALTER TABLE course
+ADD COLUMN review_count INT NOT NULL DEFAULT 0;
+
+CALL post_review(5.0, 'Good practical', 7,2); -- this works 
+CALL post_review(6.0, 'good', 7,1); -- this shd rollback until savepoint 
+
+drop table review; 
+-- CREATE TABLE IF NOT EXISTS `lms_db_nov_2026`.`review` (
+--   `id` INT NOT NULL AUTO_INCREMENT,
+--   `rating` DOUBLE NULL,
+--   `review_text` VARCHAR(255) NULL,
+--   `learner_id` INT NOT NULL,
+--   `course_id` INT NOT NULL,
+--   PRIMARY KEY (`id`, `learner_id`, `course_id`),
+--   INDEX `fk_review_learner1_idx` (`learner_id` ASC) ,
+--   INDEX `fk_review_course1_idx` (`course_id` ASC) ,
+--   CONSTRAINT `fk_review_learner1`
+--     FOREIGN KEY (`learner_id`)
+--     REFERENCES `lms_db_nov_2026`.`learner` (`id`)
+--     ON DELETE NO ACTION
+--     ON UPDATE NO ACTION,
+--   CONSTRAINT `fk_review_course1`
+--     FOREIGN KEY (`course_id`)
+--     REFERENCES `lms_db_nov_2026`.`course` (`id`)
+--     ON DELETE NO ACTION
+--     ON UPDATE NO ACTION)
+-- ENGINE = InnoDB;
+
+
+
+-- ```````````````````````````````````````````````````````` CURSOR : they are used to loop through a result set one record at a time. 
+
+use lms_db_2026;
+
+select c.name 
+from learner l 
+JOIN learner_course lc ON lc.learner_id = l.id
+JOIN course c ON c.id = lc.course_id
+and l.id=7;
+ 
+    
+-- in the above query we get the result in one go. 
+-- but if we use cursor, we will get same resultset, one record at a time so we can do some ops with them if need be. 
+
+-- create the procedure to display all courses by learber id using cursor. 
+
+drop procedure learner_by_course;
+
+delimiter $$
+create procedure learner_by_course(IN p_learner_id INT, OUT p_courses varchar(500))
+begin
+	declare v_num INT; 
+    declare i INT default 0; 
+    declare c_name varchar(255) default ''; 
+    declare courses varchar(500) default '';
+    
+	-- write sql and save it in cursor 
+    DECLARE cur cursor FOR  
+		select c.name 
+		from learner l 
+		JOIN learner_course lc ON lc.learner_id = l.id
+		JOIN course c ON c.id = lc.course_id
+		and l.id= p_learner_id; 
+	
+    -- our query is in cursor but we need to fetch that info , but before that lets figure out th enumber f times we need to run the loop 
+    select count(id) into v_num
+    from learner_course
+    where learner_id = p_learner_id; 
+    
+    -- open the cursor 
+    open cur;
+	while i < v_num do
+		 -- fetch course names from cursor cur 
+		fetch cur into c_name;  -- one by one the course names will be with c_name 
+		SET courses = CONCAT(courses , ' ' , c_name);
+        SET i = i +1; 
+    end while;
+    
+    close cur; 
+    
+    SET p_courses = courses; 
+end; 
+$$
+
+CALL learner_by_course(7, @courses); 
+select @courses; 
